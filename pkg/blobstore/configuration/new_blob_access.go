@@ -13,6 +13,7 @@ import (
 	"github.com/buildbarn/bb-storage/pkg/blobstore/readcaching"
 	"github.com/buildbarn/bb-storage/pkg/blobstore/readfallback"
 	"github.com/buildbarn/bb-storage/pkg/blobstore/sharding"
+	"github.com/buildbarn/bb-storage/pkg/blobstore/site"
 	"github.com/buildbarn/bb-storage/pkg/blockdevice"
 	"github.com/buildbarn/bb-storage/pkg/clock"
 	"github.com/buildbarn/bb-storage/pkg/digest"
@@ -357,6 +358,12 @@ func (nc *simpleNestedBlobAccessCreator) newNestedBlobAccessBare(configuration *
 				&globalLock,
 				storageTypeName,
 				creator.GetDefaultCapabilitiesProvider())
+			if path := os.Getenv("BUILDBARN_SITE_CONFIG"); storageTypeName == "cas" && path != "" {
+				localBlobAccess, err = site.Open(nc.terminationGroup, localBlobAccess, path)
+				if err != nil {
+					return BlobAccessInfo{}, "", util.StatusWrap(err, "Failed to configure site CAS")
+				}
+			}
 		}
 		return BlobAccessInfo{
 			BlobAccess:      localBlobAccess,

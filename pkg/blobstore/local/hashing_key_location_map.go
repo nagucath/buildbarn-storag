@@ -50,6 +50,8 @@ var (
 )
 
 type hashingKeyLocationMap struct {
+	retired map[Key]struct{}
+
 	recordArray        LocationRecordArray
 	recordsCount       int
 	hashInitialization uint64
@@ -151,6 +153,10 @@ func (klm *hashingKeyLocationMap) Get(key Key) (Location, error) {
 }
 
 func (klm *hashingKeyLocationMap) Put(key Key, location Location) error {
+	// Check on finalization, including slow refreshes and composite slices.
+	if _, ok := klm.retired[key]; ok {
+		return nil
+	}
 	record := LocationRecord{
 		RecordKey: LocationRecordKey{Key: key},
 		Location:  location,

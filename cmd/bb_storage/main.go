@@ -187,7 +187,7 @@ func main() {
 							contentAddressableStorage,
 							configuration.MaximumMessageSizeBytes))
 					bytestream.RegisterByteStreamServer(
-						s,
+						s.(*grpc.Server),
 						grpcservers.NewByteStreamServer(
 							contentAddressableStorage,
 							1<<16,
