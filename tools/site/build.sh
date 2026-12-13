@@ -7,7 +7,7 @@ output=$(realpath -m "${1:?expected a destination binary}")
 workdir=$(mktemp -d)
 trap 'rm -r -- "$workdir"' EXIT
 export GOWORK=off GOTOOLCHAIN=local GOFLAGS=-mod=readonly
-cp -r "$repo"/{cmd,internal,pkg,go.mod,go.sum} "$workdir/"
+cp -R "$repo"/{cmd,internal,pkg,go.mod,go.sum} "$workdir/"
 cd "$workdir"
 go test -race ./pkg/blobstore/site
 # Upstream's Bazel test mocks do not exist in the Git archive. Check all
