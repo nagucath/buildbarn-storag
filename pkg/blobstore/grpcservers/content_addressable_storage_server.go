@@ -2,6 +2,8 @@ package grpcservers
 
 import (
 	"context"
+	"os"
+	"sync"
 
 	remoteexecution "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"github.com/buildbarn/bb-storage/pkg/blobstore"
@@ -124,21 +126,36 @@ func (s *contentAddressableStorageServer) BatchUpdateBlobs(ctx context.Context, 
 	}
 
 	response := &remoteexecution.BatchUpdateBlobsResponse{
-		Responses: make([]*remoteexecution.BatchUpdateBlobsResponse_Response, 0, len(in.Requests)),
+		Responses: make([]*remoteexecution.BatchUpdateBlobsResponse_Response, len(in.Requests)),
 	}
-	for _, request := range in.Requests {
-		digest, err := digestFunction.NewDigestFromProto(request.Digest)
+	put := func(i int) {
+		request := in.Requests[i]
+		d, err := digestFunction.NewDigestFromProto(request.Digest)
 		if err == nil {
-			err = s.contentAddressableStorage.Put(
-				ctx,
-				digest,
-				buffer.NewCASBufferFromByteSlice(digest, request.Data, buffer.UserProvided))
+			err = s.contentAddressableStorage.Put(ctx, d, buffer.NewCASBufferFromByteSlice(d, request.Data, buffer.UserProvided))
 		}
-		response.Responses = append(response.Responses,
-			&remoteexecution.BatchUpdateBlobsResponse_Response{
-				Digest: request.Digest,
-				Status: status.Convert(err).Proto(),
+		response.Responses[i] = &remoteexecution.BatchUpdateBlobsResponse_Response{
+			Digest: request.Digest,
+			Status: status.Convert(err).Proto(),
+		}
+	}
+	// Coalesce independent small writes into the site's durable group
+	// commit. The original order and per-object gRPC errors are retained.
+	if len(in.Requests) > 1 && os.Getenv("BUILDBARN_SITE_BATCH_PUT") == "1" {
+		var wg sync.WaitGroup
+		n := min(32, len(in.Requests))
+		for worker := range n {
+			wg.Go(func() {
+				for i := worker; i < len(in.Requests); i += n {
+					put(i)
+				}
 			})
+		}
+		wg.Wait()
+	} else {
+		for i := range in.Requests {
+			put(i)
+		}
 	}
 	return response, nil
 }

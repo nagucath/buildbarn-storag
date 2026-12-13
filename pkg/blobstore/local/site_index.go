@@ -3,6 +3,7 @@ package local
 import (
 	"errors"
 	"github.com/buildbarn/bb-storage/pkg/blobstore"
+	"github.com/buildbarn/bb-storage/pkg/blobstore/buffer"
 	"github.com/buildbarn/bb-storage/pkg/digest"
 )
 
@@ -76,4 +77,92 @@ func (s *SiteIndex) SetShared(d digest.Digest, shared bool) error {
 		}
 	}
 	return nil
+}
+
+// OffloadLimit checks that data, key records and the state file share the
+// same synchronization domain. An in-memory backend cannot own evictions.
+func (s *SiteIndex) OffloadLimit(ps *PeriodicSyncer) (int64, error) {
+	m, ok := s.store.locationBlobMap.(*OldCurrentNewLocationBlobMap)
+	if !ok || ps == nil || ps.sourceLock != s.store.lock {
+		return 0, errors.New("offload requires the local CAS syncer")
+	}
+	bl, ok := m.blockList.(*PersistentBlockList)
+	if !ok || ps.source != bl {
+		return 0, errors.New("offload requires persistent blocks")
+	}
+	if _, ok := bl.blockAllocator.(*blockDeviceBackedBlockAllocator); !ok {
+		return 0, errors.New("offload requires a persistent block device")
+	}
+	if _, ok := s.table.recordArray.(*blockDeviceBackedLocationRecordArray); !ok {
+		return 0, errors.New("offload requires a persistent key index")
+	}
+	return m.blockSizeBytes, nil
+}
+
+// PutPack makes one contiguous allocation for a bounded set of individually
+// validated CAS objects. As with GetFromComposite, each object has its own
+// key and range. The pack has no key and needs no special read support.
+func (s *SiteIndex) PutPack(ds []digest.Digest, data []byte) error {
+	var total int64
+	for _, d := range ds {
+		if n := d.GetSizeBytes(); n <= 0 || n > int64(len(data))-total {
+			return errors.New("invalid offload range")
+		} else {
+			total += n
+		}
+	}
+	if total == 0 || total != int64(len(data)) {
+		return errors.New("wrong offload pack size")
+	}
+	f := s.store
+	f.lock.Lock()
+	write, err := f.locationBlobMap.Put(total)
+	f.lock.Unlock()
+	if err != nil {
+		return err
+	}
+	finalize := write(buffer.NewValidatedBufferFromByteSlice(data))
+	f.lock.Lock()
+	defer f.lock.Unlock()
+	loc, err := finalize()
+	if err != nil {
+		return err
+	}
+	for _, d := range ds {
+		loc.SizeBytes = d.GetSizeBytes()
+		if err := s.table.Put(f.getKey(d), loc); err != nil {
+			return err
+		}
+		loc.OffsetBytes += loc.SizeBytes
+	}
+	return nil
+}
+
+// Checkpoint must follow the final Put of an offload batch. A regular
+// local Put is only an allocation, not a durability acknowledgement.
+// Never race the periodic or shutdown epoch. Leave the NVMe copies in
+// place if any of the three barriers fails.
+func (s *SiteIndex) Checkpoint(ps *PeriodicSyncer) error {
+	if _, err := s.OffloadLimit(ps); err != nil {
+		return err
+	}
+	ps.checkpointLock.Lock()
+	defer ps.checkpointLock.Unlock()
+	ps.sourceLock.Lock()
+	if ps.source.(*PersistentBlockList).closedForWriting {
+		ps.sourceLock.Unlock()
+		return errClosedForWriting
+	}
+	ps.source.NotifySyncStarting(false)
+	ps.sourceLock.Unlock()
+	if err := ps.dataSyncer(); err != nil {
+		return err
+	}
+	if err := s.table.recordArray.(*blockDeviceBackedLocationRecordArray).device.Sync(); err != nil {
+		return err
+	}
+	ps.sourceLock.Lock()
+	ps.source.NotifySyncCompleted()
+	ps.sourceLock.Unlock()
+	return ps.writePersistentState()
 }

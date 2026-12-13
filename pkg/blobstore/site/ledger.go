@@ -346,7 +346,10 @@ func (s *store) promote(ctx context.Context, d digest.Digest) error {
 		}
 	}()
 	// Pass the local CAS stream to S3, never through another cache worker.
-	b := s.BlobAccess.Get(ctx, d)
+	b := s.hotRead(ctx, d, false)
+	if b == nil {
+		b = s.BlobAccess.Get(ctx, d)
+	}
 	if _, e := b.GetSizeBytes(); e != nil {
 		b.Discard()
 		return e
@@ -371,7 +374,7 @@ func (s *store) applyPeer(ctx context.Context, d digest.Digest) error {
 	if s.index.Shared(d) {
 		return s.book.own(d, s.index.SetShared)
 	}
-	if s.index.Local(d) {
+	if s.hot.contains(d) || s.index.Local(d) {
 		if err := s.verify(ctx, d); err != nil {
 			return err
 		}

@@ -22,8 +22,10 @@ type PeriodicSyncer struct {
 	keyLocationMapHashInitialization uint64
 	dataSyncer                       DataSyncer
 
-	sourceLock *sync.RWMutex
-	source     PersistentStateSource
+	// Serialize periodic, final and explicit site offload checkpoints.
+	checkpointLock sync.Mutex
+	sourceLock     *sync.RWMutex
+	source         PersistentStateSource
 
 	storeLock sync.Mutex
 	store     PersistentStateStore
@@ -181,6 +183,8 @@ func (ps *PeriodicSyncer) ProcessBlockPut(ctx context.Context) bool {
 		}
 	}
 
+	ps.checkpointLock.Lock()
+	defer ps.checkpointLock.Unlock()
 	ps.sourceLock.Lock()
 	ps.notifyAndSyncDataLocked(false)
 	if !keepGoing {

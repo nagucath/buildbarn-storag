@@ -215,6 +215,7 @@ func (nc *simpleNestedBlobAccessCreator) newNestedBlobAccessBare(configuration *
 		}
 
 		var globalLock sync.RWMutex
+		var periodicSyncer *local.PeriodicSyncer
 		var blockList local.BlockList
 		var keyLocationMapHashInitialization uint64
 		initialBlockCount := 0
@@ -256,7 +257,7 @@ func (nc *simpleNestedBlobAccessCreator) newNestedBlobAccessBare(configuration *
 				return BlobAccessInfo{}, "", util.StatusWrap(err, "Failed to obtain minimum epoch duration")
 			}
 			minimumEpochInterval := persistent.MinimumEpochInterval.AsDuration()
-			periodicSyncer := local.NewPeriodicSyncer(
+			periodicSyncer = local.NewPeriodicSyncer(
 				persistentBlockList,
 				&globalLock,
 				persistentStateStore,
@@ -359,7 +360,7 @@ func (nc *simpleNestedBlobAccessCreator) newNestedBlobAccessBare(configuration *
 				storageTypeName,
 				creator.GetDefaultCapabilitiesProvider())
 			if path := os.Getenv("BUILDBARN_SITE_CONFIG"); storageTypeName == "cas" && path != "" {
-				localBlobAccess, err = site.Open(nc.terminationGroup, localBlobAccess, path)
+				localBlobAccess, err = site.Open(nc.terminationGroup, localBlobAccess, path, periodicSyncer)
 				if err != nil {
 					return BlobAccessInfo{}, "", util.StatusWrap(err, "Failed to configure site CAS")
 				}

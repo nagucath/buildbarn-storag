@@ -30,6 +30,8 @@ type config struct {
 	Ledger        string
 	ReadCache     string
 	ReadBytes     int64
+	HotDirectory  string
+	HotBytes      int64
 	MemoryBytes   int64
 	WindowSeconds int
 	Uploaders     int
@@ -50,9 +52,10 @@ type store struct {
 	link  *transport
 	book  *ledger
 	heat  *heat
+	hot   *hotPool
 }
 
-func Open(group program.Group, base blobstore.BlobAccess, path string) (blobstore.BlobAccess, error) {
+func Open(group program.Group, base blobstore.BlobAccess, path string, syncer *local.PeriodicSyncer) (blobstore.BlobAccess, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -91,22 +94,51 @@ func Open(group program.Group, base blobstore.BlobAccess, path string) (blobstor
 		}
 	}
 	s := &store{BlobAccess: base, index: index, cloud: g, files: files, ram: newMemory(cfg.MemoryBytes), link: link, book: book, heat: newHeat(time.Duration(cfg.WindowSeconds) * time.Second)}
-	register.Do(func() { prometheus.MustRegister(events, lastExchange) })
+	if cfg.HotDirectory != "" || cfg.HotBytes != 0 {
+		block, err := index.OffloadLimit(syncer)
+		if err != nil {
+			book.db.Close()
+			return nil, err
+		}
+		if cfg.HotDirectory == filepath.Clean(cfg.ReadCache) || cfg.HotBytes < block {
+			book.db.Close()
+			return nil, errors.New("hot tier must have a private directory and fit a full CAS block")
+		}
+		s.hot, err = newHotPool(cfg.HotDirectory, cfg.HotBytes, block, func() error { return index.Checkpoint(syncer) })
+		if err != nil {
+			book.db.Close()
+			return nil, err
+		}
+	}
+	register.Do(func() { prometheus.MustRegister(events, lastExchange, hotUsage, hotCount, hotTraffic) })
 	group.Go(func(ctx context.Context, _, _ program.Group) error {
 		ctx, cancel := context.WithCancel(ctx)
 		var wg sync.WaitGroup
-		defer func() { cancel(); wg.Wait(); book.db.Close(); g.client.CloseIdleConnections() }()
+		defer func() {
+			cancel()
+			wg.Wait()
+			if s.hot != nil {
+				s.hot.writer.Lock()
+				s.hot.small.Close()
+				s.hot.writer.Unlock()
+			}
+			book.db.Close()
+			g.client.CloseIdleConnections()
+		}()
 		for range cfg.Uploaders {
 			wg.Go(func() { s.upload(ctx) })
 		}
 		wg.Go(func() { s.importLoop(ctx) })
+		if s.hot != nil {
+			wg.Go(func() { s.offloadLoop(ctx) })
+		}
 		if link != nil {
 			return s.syncLoop(ctx, link)
 		}
 		<-ctx.Done()
 		return nil
 	})
-	log.Printf("site CAS ready: S3 %s, NVMe cache %d bytes, %d uploaders", cfg.S3.Host, cfg.ReadBytes, cfg.Uploaders)
+	log.Printf("site CAS ready: S3 %s, NVMe hot %d bytes, shared read cache %d bytes, %d uploaders", cfg.S3.Host, cfg.HotBytes, cfg.ReadBytes, cfg.Uploaders)
 	return s, nil
 }
 func eligible(d digest.Digest) bool {
@@ -116,11 +148,64 @@ func (s *store) Get(ctx context.Context, d digest.Digest) buffer.Buffer {
 	if !eligible(d) {
 		return s.BlobAccess.Get(ctx, d)
 	}
+	if b := s.hotRead(ctx, d, true); b != nil {
+		return b
+	}
+	return s.getLower(ctx, d)
+}
+func (s *store) hotRead(ctx context.Context, d digest.Digest, count bool) buffer.Buffer {
+	if s.hot == nil {
+		return nil
+	}
+	f, e, err := s.hot.open(id(d), count)
+	if err != nil {
+		if os.IsNotExist(err) {
+			s.hot.corrupt(e)
+			return nil
+		}
+		return buffer.NewBufferFromError(status.Errorf(codes.Unavailable, "open NVMe CAS: %v", err))
+	}
+	if f == nil {
+		return nil
+	}
+	b := buffer.NewCASBufferFromReader(d, f, buffer.BackendProvided(func(ok bool) {
+		if !ok {
+			s.hot.corrupt(e)
+			return
+		}
+		if count {
+			events.WithLabelValues("hot_read").Inc()
+			hotTraffic.WithLabelValues("read").Add(float64(d.GetSizeBytes()))
+			if !s.index.Shared(d) {
+				s.heat.seen(d, scope(ctx, d), false, time.Now())
+			}
+		}
+	}))
+	return buffer.WithErrorHandler(b, &retryHot{s: s, ctx: ctx, d: d})
+}
+
+type retryHot struct {
+	s       *store
+	ctx     context.Context
+	d       digest.Digest
+	retried bool
+}
+
+func (r *retryHot) Done() {}
+func (r *retryHot) OnError(err error) (buffer.Buffer, error) {
+	if r.retried || r.ctx.Err() != nil || status.Code(err) == codes.InvalidArgument {
+		return nil, err
+	}
+	r.retried = true
+	events.WithLabelValues("hot_retry").Inc()
+	return r.s.getLower(r.ctx, r.d), nil
+}
+func (s *store) getLower(ctx context.Context, d digest.Digest) buffer.Buffer {
 	if !s.index.Shared(d) {
 		b := s.BlobAccess.Get(ctx, d)
 		if _, err := b.GetSizeBytes(); err == nil {
 			project := scope(ctx, d)
-			return buffer.ObserveCASRead(d, b, func(ok bool) {
+			return s.hot.replay(ctx, d, b, func(ok bool) {
 				if ok {
 					events.WithLabelValues("local_read").Inc()
 					s.heat.seen(d, project, false, time.Now())
@@ -184,6 +269,10 @@ func (s *store) readShared(ctx context.Context, d digest.Digest, f *fill) buffer
 	}))
 }
 func (s *store) GetFromComposite(ctx context.Context, p, c digest.Digest, slicer slicing.BlobSlicer) buffer.Buffer {
+	if s.hot.contains(p) {
+		b, _ := slicer.Slice(s.Get(ctx, p), c)
+		return b
+	}
 	if !s.index.Shared(p) {
 		b := s.BlobAccess.GetFromComposite(ctx, p, c, slicer)
 		if _, err := b.GetSizeBytes(); err == nil || !s.index.Shared(p) {
@@ -199,9 +288,25 @@ func (s *store) Put(ctx context.Context, d digest.Digest, b buffer.Buffer) error
 		// Validate duplicate uploads, but never rematerialize a shared shard on HDD.
 		return b.IntoWriter(io.Discard)
 	}
+	if s.hot != nil && eligible(d) && d.GetSizeBytes() <= s.hot.block {
+		return s.hot.put(ctx, d, b)
+	}
 	return s.BlobAccess.Put(ctx, d, b)
 }
 func (s *store) FindMissing(ctx context.Context, ds digest.Set) (digest.Set, error) {
+	// Avoid old-block refreshes on the HDD for hot and shared hits.
+	if s.hot != nil {
+		lower := digest.NewSetBuilder()
+		for _, d := range ds.Items() {
+			if !s.hot.contains(d) && !s.index.Shared(d) {
+				lower.Add(d)
+			}
+		}
+		ds = lower.Build()
+		if ds.Empty() {
+			return digest.EmptySet, nil
+		}
+	}
 	// No cloud probe on the lookup path. Filter the *actual* local misses
 	// last, including keys promoted during a concurrent block rotation.
 	missing, e := s.BlobAccess.FindMissing(ctx, ds)
@@ -210,7 +315,7 @@ func (s *store) FindMissing(ctx context.Context, ds digest.Set) (digest.Set, err
 	}
 	out := digest.NewSetBuilder()
 	for _, d := range missing.Items() {
-		if !s.index.Shared(d) {
+		if !s.index.Shared(d) && !s.hot.contains(d) {
 			out.Add(d)
 		}
 	}
