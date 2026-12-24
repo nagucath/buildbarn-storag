@@ -28,16 +28,18 @@ import (
 )
 
 type config struct {
-	Ledger        string
-	ReadCache     string
-	ReadBytes     int64
-	HotDirectory  string
-	HotBytes      int64
-	MemoryBytes   int64
-	WindowSeconds int
-	Uploaders     int
-	S3            S3
-	Peer          *Peer
+	Ledger          string
+	ReadCache       string
+	ReadBytes       int64
+	HotDirectory    string
+	HotBytes        int64
+	HotObjects      int
+	DeferredRefresh bool
+	MemoryBytes     int64
+	WindowSeconds   int
+	Uploaders       int
+	S3              S3
+	Peer            *Peer
 }
 
 var events = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "buildbarn_site_events_total", Help: "Placement operations by result."}, []string{"result"})
@@ -95,7 +97,7 @@ func Open(group program.Group, base blobstore.BlobAccess, path string, syncer *l
 		}
 	}
 	s := &store{BlobAccess: base, index: index, cloud: g, files: files, ram: newMemory(cfg.MemoryBytes), link: link, book: book, heat: newHeat(time.Duration(cfg.WindowSeconds) * time.Second)}
-	if cfg.HotDirectory != "" || cfg.HotBytes != 0 {
+	if cfg.HotDirectory != "" || cfg.HotBytes != 0 || cfg.HotObjects != 0 || cfg.DeferredRefresh {
 		block, err := index.OffloadLimit(syncer)
 		if err != nil {
 			book.db.Close()
@@ -105,13 +107,25 @@ func Open(group program.Group, base blobstore.BlobAccess, path string, syncer *l
 			book.db.Close()
 			return nil, errors.New("hot tier must have a private directory and fit a full CAS block")
 		}
-		s.hot, err = newHotPool(cfg.HotDirectory, cfg.HotBytes, block, func() error { return index.Checkpoint(syncer) })
+		s.hot, err = openHotPool(cfg.HotDirectory, cfg.HotBytes, block, cfg.HotObjects, func() error {
+			index.WakeRefresh()
+			return index.Checkpoint(syncer)
+		})
 		if err != nil {
 			book.db.Close()
 			return nil, err
 		}
+		if cfg.DeferredRefresh {
+			index.EnableRefresh(s.hot.contains)
+		}
 	}
-	register.Do(func() { prometheus.MustRegister(events, lastExchange); registerHot(s.hot) })
+	register.Do(func() {
+		prometheus.MustRegister(events, lastExchange)
+		registerHot(s.hot)
+		if cfg.DeferredRefresh {
+			index.RegisterRefresh()
+		}
+	})
 	group.Go(func(ctx context.Context, _, _ program.Group) error {
 		ctx, cancel := context.WithCancel(ctx)
 		var wg sync.WaitGroup
@@ -132,6 +146,9 @@ func Open(group program.Group, base blobstore.BlobAccess, path string, syncer *l
 		wg.Go(func() { s.importLoop(ctx) })
 		if s.hot != nil {
 			wg.Go(func() { s.offloadLoop(ctx) })
+			if cfg.DeferredRefresh {
+				wg.Go(func() { index.RunRefresh(ctx) })
+			}
 		}
 		if link != nil {
 			return s.syncLoop(ctx, link)
@@ -201,7 +218,7 @@ func (r *retryHot) OnError(err error) (buffer.Buffer, error) {
 }
 func (s *store) getLower(ctx context.Context, d digest.Digest) buffer.Buffer {
 	if !s.index.Shared(d) {
-		b := s.BlobAccess.Get(ctx, d)
+		b := s.index.ReadForReplay(ctx, d)
 		if _, err := b.GetSizeBytes(); err == nil {
 			project := scope(ctx, d)
 			return s.hot.replay(ctx, d, b, func(ok bool) {
@@ -293,22 +310,14 @@ func (s *store) Put(ctx context.Context, d digest.Digest, b buffer.Buffer) error
 	return s.BlobAccess.Put(ctx, d, b)
 }
 func (s *store) FindMissing(ctx context.Context, ds digest.Set) (digest.Set, error) {
-	// Avoid old-block refreshes on the HDD for hot and shared hits.
-	if s.hot != nil {
-		lower := digest.NewSetBuilder()
-		for _, d := range ds.Items() {
-			if !s.hot.contains(d) && !s.index.Shared(d) {
-				lower.Add(d)
-			}
-		}
-		ds = lower.Build()
-		if ds.Empty() {
-			return digest.EmptySet, nil
-		}
+	var missing digest.Set
+	var e error
+	if s.hot == nil {
+		missing, e = s.BlobAccess.FindMissing(ctx, ds)
+	} else {
+		missing, e = s.findInTiers(ctx, ds)
 	}
-	// No cloud probe on the lookup path. Filter the *actual* local misses
-	// last, including keys promoted during a concurrent block rotation.
-	missing, e := s.BlobAccess.FindMissing(ctx, ds)
+	// Recheck misses to cover concurrent promotion and publication.
 	if e != nil || missing.Empty() {
 		return missing, e
 	}

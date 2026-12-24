@@ -237,15 +237,19 @@ func (lbm *OldCurrentNewLocationBlobMap) increaseTotalBlocksToBeReleased(newValu
 // contents.
 func (lbm *OldCurrentNewLocationBlobMap) Get(location Location) (LocationBlobGetter, bool) {
 	return func(digest digest.Digest) buffer.Buffer {
-		totalBlocksToBeReleased := lbm.totalBlocksReleased + uint64(location.BlockIndex) + 1
-		return lbm.blockList.Get(location.BlockIndex, digest, location.OffsetBytes, location.SizeBytes, func(dataIsValid bool) {
-			if !dataIsValid {
-				if blocksReleased := lbm.increaseTotalBlocksToBeReleased(totalBlocksToBeReleased); blocksReleased > 0 {
-					lbm.errorLogger.Log(status.Errorf(codes.Internal, "Releasing %d blocks due to a data integrity error", blocksReleased))
-				}
-			}
-		})
+		return lbm.blockList.Get(location.BlockIndex, digest, location.OffsetBytes, location.SizeBytes, lbm.integrityCallback(location.BlockIndex))
 	}, location.BlockIndex < len(lbm.oldBlocks)
+}
+
+func (lbm *OldCurrentNewLocationBlobMap) integrityCallback(index int) buffer.DataIntegrityCallback {
+	totalBlocksToBeReleased := lbm.totalBlocksReleased + uint64(index) + 1
+	return func(dataIsValid bool) {
+		if !dataIsValid {
+			if blocksReleased := lbm.increaseTotalBlocksToBeReleased(totalBlocksToBeReleased); blocksReleased > 0 {
+				lbm.errorLogger.Log(status.Errorf(codes.Internal, "Releasing %d blocks due to a data integrity error", blocksReleased))
+			}
+		}
+	}
 }
 
 // resetAllocationBlockIndex resets the counters used to determine from

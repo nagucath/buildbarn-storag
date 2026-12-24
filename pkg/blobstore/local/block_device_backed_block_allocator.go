@@ -190,22 +190,25 @@ func (pb *blockDeviceBackedBlock) Release() {
 }
 
 func (pb *blockDeviceBackedBlock) Get(digest digest.Digest, offsetBytes, sizeBytes int64, dataIntegrityCallback buffer.DataIntegrityCallback) buffer.Buffer {
+	return pb.blockAllocator.readBufferFactory.NewBufferFromReaderAt(
+		digest, pb.openReader(offsetBytes, sizeBytes), sizeBytes, dataIntegrityCallback)
+}
+
+// openReader pins the allocation for an exact range before the caller
+// drops the location-map lock. Close releases the reference.
+func (pb *blockDeviceBackedBlock) openReader(offsetBytes, sizeBytes int64) *blockDeviceBackedBlockReader {
 	if c := pb.usecount.Add(1); c <= 1 {
 		panic(fmt.Sprintf("Get(): Block has invalid reference count %d", c))
 	}
 	pb.blockAllocator.blockAllocatorGetsStarted.Inc()
 
-	return pb.blockAllocator.readBufferFactory.NewBufferFromReaderAt(
-		digest,
-		&blockDeviceBackedBlockReader{
-			SectionReader: *io.NewSectionReader(
-				pb.blockAllocator.blockDevice,
-				pb.deviceOffsetSectors*int64(pb.blockAllocator.sectorSizeBytes)+offsetBytes,
-				sizeBytes),
-			block: pb,
-		},
-		sizeBytes,
-		dataIntegrityCallback)
+	return &blockDeviceBackedBlockReader{
+		SectionReader: *io.NewSectionReader(
+			blockdevice.ReaderForSize(pb.blockAllocator.blockDevice, sizeBytes),
+			pb.deviceOffsetSectors*int64(pb.blockAllocator.sectorSizeBytes)+offsetBytes,
+			sizeBytes),
+		block: pb,
+	}
 }
 
 func (pb *blockDeviceBackedBlock) HasSpace(sizeBytes int64) bool {

@@ -20,19 +20,52 @@ import (
 type contentAddressableStorageServer struct {
 	contentAddressableStorage blobstore.BlobAccess
 	maximumMessageSizeBytes   int64
+	siteBatch                 bool
+	reads, writes             chan struct{}
 }
 
 // NewContentAddressableStorageServer creates a GRPC service for serving
 // the contents of a Bazel Content Addressable Storage (CAS) to Bazel.
 func NewContentAddressableStorageServer(contentAddressableStorage blobstore.BlobAccess, maximumMessageSizeBytes int64) remoteexecution.ContentAddressableStorageServer {
-	return &contentAddressableStorageServer{
+	s := &contentAddressableStorageServer{
 		contentAddressableStorage: contentAddressableStorage,
 		maximumMessageSizeBytes:   maximumMessageSizeBytes,
+		siteBatch:                 os.Getenv("BUILDBARN_SITE_BATCH_PUT") == "1",
 	}
+	if s.siteBatch || os.Getenv("BUILDBARN_SITE_BATCH_FRONTEND") == "1" {
+		s.reads = make(chan struct{}, 8)
+		s.writes = make(chan struct{}, 32)
+	}
+	return s
+}
+
+// Share admission across requests to this server. Acquire a permit before
+// creating a goroutine. Independent slots preserve item order and status.
+func runBatch(ctx context.Context, gate chan struct{}, n int, call func(int)) error {
+	if gate == nil {
+		for i := range n {
+			call(i)
+		}
+		return nil
+	}
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	for i := range n {
+		if err := ctx.Err(); err != nil {
+			return status.FromContextError(err).Err()
+		}
+		select {
+		case <-ctx.Done():
+			return status.FromContextError(ctx.Err()).Err()
+		case gate <- struct{}{}:
+		}
+		wg.Go(func() { defer func() { <-gate }(); call(i) })
+	}
+	return nil
 }
 
 func (s *contentAddressableStorageServer) FindMissingBlobs(ctx context.Context, in *remoteexecution.FindMissingBlobsRequest) (*remoteexecution.FindMissingBlobsResponse, error) {
-	if len(in.BlobDigests) == 0 {
+	if len(in.GetBlobDigests()) == 0 {
 		return &remoteexecution.FindMissingBlobsResponse{}, nil
 	}
 	instanceName, err := digest.NewInstanceName(in.InstanceName)
@@ -66,7 +99,7 @@ func (s *contentAddressableStorageServer) FindMissingBlobs(ctx context.Context, 
 }
 
 func (s *contentAddressableStorageServer) BatchReadBlobs(ctx context.Context, in *remoteexecution.BatchReadBlobsRequest) (*remoteexecution.BatchReadBlobsResponse, error) {
-	if len(in.Digests) == 0 {
+	if len(in.GetDigests()) == 0 {
 		return &remoteexecution.BatchReadBlobsResponse{}, nil
 	}
 	instanceName, err := digest.NewInstanceName(in.InstanceName)
@@ -98,31 +131,32 @@ func (s *contentAddressableStorageServer) BatchReadBlobs(ctx context.Context, in
 	}
 
 	response := &remoteexecution.BatchReadBlobsResponse{
-		Responses: make([]*remoteexecution.BatchReadBlobsResponse_Response, 0, len(in.Digests)),
+		Responses: make([]*remoteexecution.BatchReadBlobsResponse_Response, len(in.Digests)),
 	}
-	for i, reqDigest := range in.Digests {
+	if err := runBatch(ctx, s.reads, len(digests), func(i int) {
 		data, err := s.contentAddressableStorage.Get(
 			ctx,
 			digests[i]).ToByteSlice(int(digests[i].GetSizeBytes()))
-		response.Responses = append(response.Responses, &remoteexecution.BatchReadBlobsResponse_Response{
-			Digest: reqDigest,
+		response.Responses[i] = &remoteexecution.BatchReadBlobsResponse_Response{
+			Digest: in.Digests[i],
 			Data:   data,
 			Status: status.Convert(err).Proto(),
-		})
+		}
+	}); err != nil {
+		return nil, err
 	}
-
 	return response, nil
 }
 
 func (s *contentAddressableStorageServer) BatchUpdateBlobs(ctx context.Context, in *remoteexecution.BatchUpdateBlobsRequest) (*remoteexecution.BatchUpdateBlobsResponse, error) {
-	if len(in.Requests) == 0 {
+	if len(in.GetRequests()) == 0 {
 		return &remoteexecution.BatchUpdateBlobsResponse{}, nil
 	}
 	instanceName, err := digest.NewInstanceName(in.InstanceName)
 	if err != nil {
 		return nil, util.StatusWrapf(err, "Invalid instance name %#v", in.InstanceName)
 	}
-	digestFunction, err := instanceName.GetDigestFunction(in.DigestFunction, len(in.Requests[0].Digest.GetHash()))
+	digestFunction, err := instanceName.GetDigestFunction(in.DigestFunction, len(in.Requests[0].GetDigest().GetHash()))
 	if err != nil {
 		return nil, err
 	}
@@ -130,43 +164,36 @@ func (s *contentAddressableStorageServer) BatchUpdateBlobs(ctx context.Context, 
 	response := &remoteexecution.BatchUpdateBlobsResponse{
 		Responses: make([]*remoteexecution.BatchUpdateBlobsResponse_Response, len(in.Requests)),
 	}
-	siteBatch := os.Getenv("BUILDBARN_SITE_BATCH_PUT") == "1"
 	put := func(i int) {
 		request := in.Requests[i]
-		d, err := digestFunction.NewDigestFromProto(request.Digest)
+		d, err := digestFunction.NewDigestFromProto(request.GetDigest())
 		if err == nil {
 			var b buffer.Buffer
-			if siteBatch {
+			if s.siteBatch {
 				// Defer verification to the receiving pool. This also validates
 				// duplicate uploads without hashing admitted objects twice.
 				b = buffer.NewCASBufferFromReader(d, io.NopCloser(bytes.NewReader(request.Data)), buffer.UserProvided)
 			} else {
 				b = buffer.NewCASBufferFromByteSlice(d, request.Data, buffer.UserProvided)
 			}
-			err = s.contentAddressableStorage.Put(ctx, d, b)
+			if s.writes != nil && !s.siteBatch {
+				// A forwarding frontend must reject damaged data before
+				// opening an upstream ByteStream, including duplicate PUTs.
+				_, err = b.GetSizeBytes()
+			}
+			if err == nil {
+				err = s.contentAddressableStorage.Put(ctx, d, b)
+			} else {
+				b.Discard()
+			}
 		}
 		response.Responses[i] = &remoteexecution.BatchUpdateBlobsResponse_Response{
-			Digest: request.Digest,
+			Digest: request.GetDigest(),
 			Status: status.Convert(err).Proto(),
 		}
 	}
-	// Coalesce independent small writes into the site's durable group
-	// commit. The original order and per-object gRPC errors are retained.
-	if len(in.Requests) > 1 && siteBatch {
-		var wg sync.WaitGroup
-		n := min(32, len(in.Requests))
-		for worker := range n {
-			wg.Go(func() {
-				for i := worker; i < len(in.Requests); i += n {
-					put(i)
-				}
-			})
-		}
-		wg.Wait()
-	} else {
-		for i := range in.Requests {
-			put(i)
-		}
+	if err := runBatch(ctx, s.writes, len(in.Requests), put); err != nil {
+		return nil, err
 	}
 	return response, nil
 }

@@ -24,8 +24,15 @@ go test -race ./pkg/blobstore/site
 # Upstream's Bazel test mocks do not exist in the Git archive. Check all
 # production files in the modified packages, including build constraints.
 go vet ./pkg/blobstore/site
-for pkg in ./pkg/blobstore/buffer ./pkg/blobstore/local ./pkg/blobstore/configuration ./pkg/blobstore/grpcservers ./cmd/bb_storage; do
+for pkg in ./pkg/blockdevice ./pkg/blobstore/buffer ./pkg/blobstore/local ./pkg/blobstore/configuration ./pkg/blobstore/grpcservers ./cmd/bb_storage; do
     mapfile -t files < <(go list -f '{{range .GoFiles}}{{$.Dir}}/{{.}}{{"\n"}}{{end}}' "$pkg" | sed '/^$/d')
+    case "$pkg" in
+        ./pkg/blockdevice) files+=("$PWD/$pkg/site_sparse_linux_test.go") ;;
+        ./pkg/blobstore/local) files+=("$PWD/$pkg/site_refresh_test.go") ;;
+    esac
+    if [[ $pkg == ./pkg/blockdevice || $pkg == ./pkg/blobstore/local ]]; then
+        go test -race "${files[@]}"
+    fi
     go vet "${files[@]}"
 done
 CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w' -o "$output" ./cmd/bb_storage

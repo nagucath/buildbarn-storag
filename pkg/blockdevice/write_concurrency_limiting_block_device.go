@@ -2,6 +2,7 @@ package blockdevice
 
 import (
 	"context"
+	"io"
 
 	"golang.org/x/sync/semaphore"
 )
@@ -29,4 +30,16 @@ func (bd *writeConcurrencyLimitingBlockDevice) WriteAt(p []byte, off int64) (int
 	defer bd.semaphore.Release(1)
 
 	return bd.BlockDevice.WriteAt(p, off)
+}
+
+// ReaderForSize chooses the access pattern for an entire object or
+// coalesced range, independent of the caller's stream buffer size.
+func ReaderForSize(bd BlockDevice, size int64) io.ReaderAt {
+	if wrapped, ok := bd.(*writeConcurrencyLimitingBlockDevice); ok {
+		bd = wrapped.BlockDevice
+	}
+	if r, ok := bd.(interface{ readerForSize(int64) io.ReaderAt }); ok {
+		return r.readerForSize(size)
+	}
+	return bd
 }

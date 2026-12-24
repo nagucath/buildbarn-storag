@@ -2,6 +2,7 @@ package local
 
 import (
 	"errors"
+
 	"github.com/buildbarn/bb-storage/pkg/blobstore"
 	"github.com/buildbarn/bb-storage/pkg/blobstore/buffer"
 	"github.com/buildbarn/bb-storage/pkg/digest"
@@ -14,6 +15,7 @@ import (
 type SiteIndex struct {
 	store *flatBlobAccess
 	table *hashingKeyLocationMap
+	queue *refreshQueue
 }
 
 func NewSiteIndex(base blobstore.BlobAccess) (*SiteIndex, error) {
@@ -57,7 +59,15 @@ func (s *SiteIndex) OffloadPresent(d digest.Digest) (bool, error) {
 	if _, ok := s.table.retired[key]; ok {
 		return true, nil
 	}
-	_, err := s.table.Get(key)
+	loc, err := s.table.Get(key)
+	// Refresh a resident object into a new cold pack before retirement
+	// when the existing copy has entered the oldest quarter of blocks.
+	if err == nil && s.queue != nil {
+		m := s.store.locationBlobMap.(*OldCurrentNewLocationBlobMap)
+		if loc.BlockIndex < min(len(m.oldBlocks), max(1, m.desiredOldBlocksCount/4)) {
+			return false, nil
+		}
+	}
 	if status.Code(err) == codes.NotFound {
 		return false, nil
 	}

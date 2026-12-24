@@ -34,6 +34,9 @@ type countedDevice struct {
 	*os.File
 	writes, reads atomic.Int64
 	failed        atomic.Bool
+	readDelay     time.Duration
+	readFail      atomic.Bool
+	corrupt       atomic.Bool
 }
 
 func (dev *countedDevice) WriteAt(b []byte, off int64) (int, error) {
@@ -42,7 +45,17 @@ func (dev *countedDevice) WriteAt(b []byte, off int64) (int, error) {
 }
 func (dev *countedDevice) ReadAt(b []byte, off int64) (int, error) {
 	dev.reads.Add(1)
-	return dev.File.ReadAt(b, off)
+	if dev.readFail.Load() {
+		return 0, errors.New("injected device read failure")
+	}
+	if dev.readDelay > 0 {
+		time.Sleep(dev.readDelay)
+	}
+	n, err := dev.File.ReadAt(b, off)
+	if n > 0 && dev.corrupt.Load() {
+		b[n-1] ^= 1
+	}
+	return n, err
 }
 func (dev *countedDevice) Sync() error {
 	if dev.failed.Load() {
@@ -568,9 +581,12 @@ func TestUploadValidationThroughSDK(t *testing.T) {
 }
 
 func TestBatchValidationAndOrder(t *testing.T) {
-	for _, enabled := range []string{"0", "1"} {
+	for _, enabled := range []string{"0", "1", "frontend"} {
 		t.Run(enabled, func(t *testing.T) {
 			t.Setenv("BUILDBARN_SITE_BATCH_PUT", enabled)
+			if enabled == "frontend" {
+				t.Setenv("BUILDBARN_SITE_BATCH_FRONTEND", "1")
+			}
 			f := newFixture(t)
 			s := f.start(t, 1<<20)
 			server := grpcservers.NewContentAddressableStorageServer(s, 1<<20)

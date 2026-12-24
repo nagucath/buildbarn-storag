@@ -21,14 +21,21 @@ type hotPool struct {
 	*offload.Pool
 	block      int64
 	checkpoint func() error
+	maxObjects int
 }
 
 func newHotPool(root string, limit, block int64, checkpoint func() error) (*hotPool, error) {
+	return openHotPool(root, limit, block, 0, checkpoint)
+}
+func openHotPool(root string, limit, block int64, maxObjects int, checkpoint func() error) (*hotPool, error) {
 	if checkpoint == nil {
 		return nil, errors.New("missing site checkpoint")
 	}
 	block = min(block, limit, 5<<30)
 	policy := offload.DefaultPolicy()
+	if maxObjects != 0 {
+		policy.MaxObjects = maxObjects
+	}
 	policy.PackBytes = min(block, policy.PackBytes)
 	pool, err := offload.Open(context.Background(), offload.Options{
 		Directory: root, MaxBytes: limit, MaxObjectBytes: block, Policy: policy, Observe: observeTransfer,
@@ -36,13 +43,35 @@ func newHotPool(root string, limit, block int64, checkpoint func() error) (*hotP
 	if err != nil {
 		return nil, err
 	}
-	return &hotPool{pool, block, checkpoint}, nil
+	return &hotPool{pool, block, checkpoint, policy.MaxObjects}, nil
 }
 
 func registerHot(h *hotPool) {
 	prometheus.MustRegister(hotTraffic)
 	if h == nil {
 		return
+	}
+	prometheus.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "buildbarn_site_hot_object_limit", Help: "Maximum number of resident and reserved hot objects.",
+	}, func() float64 { return float64(h.maxObjects) }))
+	for _, state := range []string{"pending", "waiting", "replays", "pressure"} {
+		prometheus.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "buildbarn_site_hot_activity", Help: "Current hot tier operations and pressure state.", ConstLabels: prometheus.Labels{"state": state},
+		}, func() float64 {
+			stats := h.Stats()
+			switch state {
+			case "pending":
+				return float64(stats.Pending)
+			case "waiting":
+				return float64(stats.Waiting)
+			case "replays":
+				return float64(stats.Replays)
+			}
+			if stats.Pressure {
+				return 1
+			}
+			return 0
+		}))
 	}
 	for _, state := range []string{"used", "reserved", "limit"} {
 		prometheus.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
@@ -154,4 +183,59 @@ func (s *store) offloadLoop(ctx context.Context) {
 	if err := s.hot.Run(ctx, siteCold{s}); err != nil && ctx.Err() == nil {
 		log.Printf("site offload stopped: %v", err)
 	}
+}
+
+// Probe the resident pool, shared ownership and the persistent index in
+// bounded windows. Presence checks never count as S3 popularity samples.
+func (s *store) findInTiers(ctx context.Context, ds digest.Set) (digest.Set, error) {
+	missing, urgent := digest.NewSetBuilder(), digest.NewSetBuilder()
+	var keys [128]offload.Key
+	var hits [128]bool
+	var hotHits int
+	for rest := ds.Items(); len(rest) > 0; {
+		if err := ctx.Err(); err != nil {
+			return digest.EmptySet, status.FromContextError(err).Err()
+		}
+		n := min(len(rest), len(keys))
+		for i, d := range rest[:n] {
+			keys[i] = offload.Key{}
+			if eligible(d) {
+				keys[i] = offload.Key(id(d))
+			}
+		}
+		if s.index.RefreshEnabled() {
+			s.hot.TouchMany(keys[:n], hits[:n])
+		} else {
+			for i, k := range keys[:n] {
+				hits[i] = s.hot.Contains(k)
+			}
+		}
+		windowHits := 0
+		for _, hit := range hits[:n] {
+			if hit {
+				windowHits++
+			}
+		}
+		hotHits += windowHits
+		if windowHits < n {
+			if err := s.index.ScanWindow(rest[:n], hits[:n], missing, urgent); err != nil {
+				return digest.EmptySet, err
+			}
+		}
+		rest = rest[n:]
+	}
+	events.WithLabelValues("hot_lookup").Add(float64(hotHits))
+	if urgent.Length() > 0 {
+		if err := ctx.Err(); err != nil {
+			return digest.EmptySet, status.FromContextError(err).Err()
+		}
+		stale, err := s.index.RefreshUrgent(ctx, urgent.Build())
+		if err != nil {
+			return digest.EmptySet, err
+		}
+		for _, d := range stale.Items() {
+			missing.Add(d)
+		}
+	}
+	return missing.Build(), nil
 }
