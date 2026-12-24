@@ -126,18 +126,16 @@ func Open(group program.Group, base blobstore.BlobAccess, path string, syncer *l
 			index.RegisterRefresh()
 		}
 	})
-	group.Go(func(ctx context.Context, _, _ program.Group) error {
+	group.Go(func(ctx context.Context, _, _ program.Group) (result error) {
 		ctx, cancel := context.WithCancel(ctx)
 		var wg sync.WaitGroup
 		defer func() {
 			cancel()
 			wg.Wait()
 			if s.hot != nil {
-				if err := s.hot.Close(context.Background()); err != nil {
-					log.Printf("close NVMe pool: %v", err)
-				}
+				result = errors.Join(result, s.hot.Close(context.Background()))
 			}
-			book.db.Close()
+			result = errors.Join(result, book.db.Close())
 			g.client.CloseIdleConnections()
 		}()
 		for range cfg.Uploaders {

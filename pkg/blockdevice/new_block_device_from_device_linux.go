@@ -4,7 +4,6 @@
 package blockdevice
 
 import (
-	"errors"
 	"io"
 	"os"
 	"unsafe"
@@ -56,32 +55,49 @@ func NewBlockDeviceFromDevice(path string) (BlockDevice, int, int64, error) {
 	return bd, int(sectorSizeBytes), deviceSizeBytes / int64(sectorSizeBytes), nil
 }
 
-// The two read-only views share one descriptor and the same page cache.
-// Only the second VMA suppresses readahead. No queue setting is changed.
+// A positioned read can submit an unaligned range as one request even
+// when it spans pages. MADV_RANDOM faults each page separately on HDD.
+// FADV_RANDOM applies to buffered reads on this descriptor. Larger
+// streams still use the original, normally advised read-only mapping.
 type sparseDevice struct {
 	*memoryMappedBlockDevice
-	sparse memoryMappedBlockDevice
+	small positionedReader
 }
+type positionedReader struct{ fd int }
 
 func withSparseReads(base *memoryMappedBlockDevice) (BlockDevice, error) {
-	data, err := unix.Mmap(base.fd, 0, len(base.data), unix.PROT_READ, unix.MAP_SHARED)
-	if err == nil {
-		if err = unix.Madvise(data, unix.MADV_RANDOM); err == nil {
-			return &sparseDevice{base, memoryMappedBlockDevice{fd: -1, data: data}}, nil
-		}
-		unix.Munmap(data)
+	if err := unix.Fadvise(base.fd, 0, 0, unix.FADV_RANDOM); err != nil {
+		base.Close()
+		return nil, util.StatusWrap(err, "Failed to configure sparse CAS reads")
 	}
-	base.Close()
-	return nil, util.StatusWrap(err, "Failed to map sparse CAS reads")
+	return &sparseDevice{base, positionedReader{base.fd}}, nil
 }
-
 func (bd *sparseDevice) readerForSize(size int64) io.ReaderAt {
-	if size > 0 && size <= 16<<10 {
-		return &bd.sparse
+	// Match a complete ByteStream read chunk.
+	if size > 0 && size <= 64<<10 {
+		return &bd.small
 	}
 	return bd.memoryMappedBlockDevice
 }
-
-func (bd *sparseDevice) Close() error {
-	return errors.Join(unix.Munmap(bd.sparse.data), bd.memoryMappedBlockDevice.Close())
+func (r *positionedReader) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, unix.EINVAL
+	}
+	total := 0
+	for len(p) > 0 {
+		n, err := unix.Pread(r.fd, p, off)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			return total, err
+		}
+		if n == 0 {
+			return total, io.EOF
+		}
+		total += n
+		p = p[n:]
+		off += int64(n)
+	}
+	return total, nil
 }

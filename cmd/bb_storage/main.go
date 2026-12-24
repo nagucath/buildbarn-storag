@@ -30,7 +30,11 @@ import (
 )
 
 func main() {
-	program.RunMain(func(ctx context.Context, siblingsGroup, dependenciesGroup program.Group) error {
+	run := program.RunMain
+	if os.Getenv("BUILDBARN_SITE_CONFIG") != "" || os.Getenv("BUILDBARN_SITE_BATCH_FRONTEND") == "1" {
+		run = program.RunService
+	}
+	run(func(ctx context.Context, siblingsGroup, dependenciesGroup program.Group) error {
 		if len(os.Args) != 2 {
 			return status.Error(codes.InvalidArgument, "Usage: bb_storage bb_storage.jsonnet")
 		}

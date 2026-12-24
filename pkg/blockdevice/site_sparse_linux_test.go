@@ -40,9 +40,9 @@ func TestSparseDevice(t *testing.T) {
 	if err := wrapped.Sync(); err != nil {
 		t.Fatal(err)
 	}
-	for _, n := range []int{1, 4096, 16384, 16385, 1 << 20} {
+	for _, n := range []int{1, 4096, 16384, 16385, 65536, 65537, 1 << 20} {
 		r := ReaderForSize(wrapped, int64(n))
-		if (r == base) != (n > 16<<10) {
+		if (r == base) != (n > 64<<10) {
 			t.Fatal("wrong view", n)
 		}
 		p := make([]byte, n)
@@ -54,8 +54,18 @@ func TestSparseDevice(t *testing.T) {
 			t.Fatal("bounds", err)
 		}
 	}
+	sparse := ReaderForSize(wrapped, 128)
+	if n, err := sparse.ReadAt(make([]byte, 128), size-27); n != 27 || err != io.EOF {
+		t.Fatal("partial EOF", n, err)
+	}
+	if n, err := sparse.ReadAt(make([]byte, 1), -1); n != 0 || err != unix.EINVAL {
+		t.Fatal("negative offset", n, err)
+	}
 	if err := wrapped.Close(); err != nil {
 		t.Fatal(err)
+	}
+	if n, err := sparse.ReadAt(make([]byte, 1), 0); n != 0 || err != unix.EBADF {
+		t.Fatal("closed reader", n, err)
 	}
 	if _, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0); err != unix.EBADF {
 		t.Fatal("descriptor not closed", err)

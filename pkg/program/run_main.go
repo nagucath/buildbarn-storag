@@ -7,6 +7,7 @@ import (
 	"os/signal"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -15,12 +16,14 @@ import (
 // goroutines. Each error is logged. Shutdown is initiated as soon as
 // the first error arrives.
 type runMainErrorLogger struct {
+	failed          atomic.Bool
 	shutdownStarted sync.Once
 	shutdownFunc    func()
 	cancel          context.CancelFunc
 }
 
 func (el *runMainErrorLogger) Log(err error) {
+	el.failed.Store(true)
 	log.Print("Fatal error: ", err)
 	el.startShutdown(func() {
 		os.Exit(1)
@@ -94,6 +97,16 @@ var terminationSignals = []os.Signal{
 // be used to ensure an outgoing database connection is terminated after
 // an integrated RPC server is shut down.
 func RunMain(routine Routine) {
+	runMain(routine, false)
+}
+
+// RunService acknowledges a requested SIGTERM only after all routines
+// and dependencies have stopped. A failure during shutdown still exits 1.
+func RunService(routine Routine) {
+	runMain(routine, true)
+}
+
+func runMain(routine Routine, service bool) {
 	currentPID := os.Getpid()
 	relaunchIfPID1(currentPID)
 
@@ -109,6 +122,12 @@ func RunMain(routine Routine) {
 		receivedSignal := <-signalChan
 		log.Printf("Received %#v signal. Initiating graceful shutdown.", receivedSignal.String())
 		errorLogger.startShutdown(func() {
+			if service && receivedSignal == syscall.SIGTERM {
+				if errorLogger.failed.Load() {
+					os.Exit(1)
+				}
+				os.Exit(0)
+			}
 			terminateWithSignal(currentPID, receivedSignal)
 		})
 	}()
