@@ -22,6 +22,7 @@ import (
 	"github.com/buildbarn/bb-storage/pkg/digest"
 	"github.com/buildbarn/bb-storage/pkg/program"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/wignerStan/infra/go/storage/offload"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -110,7 +111,7 @@ func Open(group program.Group, base blobstore.BlobAccess, path string, syncer *l
 			return nil, err
 		}
 	}
-	register.Do(func() { prometheus.MustRegister(events, lastExchange, hotUsage, hotCount, hotTraffic) })
+	register.Do(func() { prometheus.MustRegister(events, lastExchange); registerHot(s.hot) })
 	group.Go(func(ctx context.Context, _, _ program.Group) error {
 		ctx, cancel := context.WithCancel(ctx)
 		var wg sync.WaitGroup
@@ -118,9 +119,9 @@ func Open(group program.Group, base blobstore.BlobAccess, path string, syncer *l
 			cancel()
 			wg.Wait()
 			if s.hot != nil {
-				s.hot.writer.Lock()
-				s.hot.small.Close()
-				s.hot.writer.Unlock()
+				if err := s.hot.Close(context.Background()); err != nil {
+					log.Printf("close NVMe pool: %v", err)
+				}
 			}
 			book.db.Close()
 			g.client.CloseIdleConnections()
@@ -157,12 +158,8 @@ func (s *store) hotRead(ctx context.Context, d digest.Digest, count bool) buffer
 	if s.hot == nil {
 		return nil
 	}
-	f, e, err := s.hot.open(id(d), count)
+	f, err := s.hot.OpenForVerification(ctx, offload.Key(id(d)), count)
 	if err != nil {
-		if os.IsNotExist(err) {
-			s.hot.corrupt(e)
-			return nil
-		}
 		return buffer.NewBufferFromError(status.Errorf(codes.Unavailable, "open NVMe CAS: %v", err))
 	}
 	if f == nil {
@@ -170,7 +167,9 @@ func (s *store) hotRead(ctx context.Context, d digest.Digest, count bool) buffer
 	}
 	b := buffer.NewCASBufferFromReader(d, f, buffer.BackendProvided(func(ok bool) {
 		if !ok {
-			s.hot.corrupt(e)
+			if err := f.Reject(); err != nil {
+				log.Printf("discard corrupt NVMe object: %v", err)
+			}
 			return
 		}
 		if count {

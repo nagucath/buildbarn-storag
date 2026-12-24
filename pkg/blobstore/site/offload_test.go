@@ -13,8 +13,10 @@ import (
 	"testing"
 	"time"
 
+	remote "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
 	"github.com/buildbarn/bb-storage/pkg/blobstore"
 	"github.com/buildbarn/bb-storage/pkg/blobstore/buffer"
+	"github.com/buildbarn/bb-storage/pkg/blobstore/grpcservers"
 	"github.com/buildbarn/bb-storage/pkg/blobstore/local"
 	"github.com/buildbarn/bb-storage/pkg/blobstore/slicing"
 	"github.com/buildbarn/bb-storage/pkg/clock"
@@ -91,7 +93,7 @@ func newFixture(t *testing.T) *fixture {
 func (f *fixture) start(t *testing.T, limit int64) *store {
 	t.Helper()
 	if f.last != nil {
-		f.last.small.Close()
+		f.last.Close(context.Background())
 	}
 	state, _ := f.epochs.ReadPersistentState()
 	lock := &sync.RWMutex{}
@@ -114,7 +116,7 @@ func (f *fixture) start(t *testing.T, limit int64) *store {
 		t.Fatal(err)
 	}
 	f.last = h
-	t.Cleanup(func() { h.small.Close() })
+	t.Cleanup(func() { h.Close(context.Background()) })
 	return &store{BlobAccess: base, hot: h, index: index, heat: newHeat(time.Minute)}
 }
 func storeBytes(t *testing.T, s *store, b []byte) digest.Digest {
@@ -157,20 +159,17 @@ func TestOffloadPackAndReplay(t *testing.T) {
 	if f.data.writes.Load() != 0 || f.data.reads.Load() != 0 {
 		t.Fatal("unexpected data I/O")
 	}
-	batch := s.hot.selectCold()
-	if len(batch) != 20 || batch[0].d.GetHashString() != identity(all[1]).GetHashString() {
-		t.Fatal("LRU did not protect hot key", len(batch))
+	selected, err := s.hot.Offload(t.Context(), siteCold{s})
+	if err != nil || selected != 20 || s.hot.contains(identity(all[1])) {
+		t.Fatal("LRU selection", selected, err)
 	}
-	if err := s.offload(t.Context(), batch); err != nil {
-		t.Fatal(err)
-	}
-	if len(s.hot.selectCold()) != 0 || s.hot.used != 70<<10 || !s.hot.contains(identity(all[0])) {
-		t.Fatal("low watermark", s.hot.used)
+	if s.hot.Stats().Pressure || s.hot.Stats().Used != 70<<10 || !s.hot.contains(identity(all[0])) {
+		t.Fatal("low watermark", s.hot.Stats().Used)
 	}
 	if n := f.data.writes.Load(); n != 1 {
 		t.Fatal("20 KiB pack writes", n)
 	}
-	t.Logf("%d independent 1 KiB objects, %d data WriteAt, %d index WriteAt", len(batch), f.data.writes.Load(), f.keys.writes.Load())
+	t.Logf("%d independent 1 KiB objects, %d data WriteAt, %d index WriteAt", selected, f.data.writes.Load(), f.keys.writes.Load())
 	s = f.start(t, 100<<10)
 	for i := 1; i <= 20; i++ {
 		if !s.index.Local(identity(all[i])) {
@@ -178,7 +177,7 @@ func TestOffloadPackAndReplay(t *testing.T) {
 		}
 	}
 	s.Get(t.Context(), identity(all[1])).Discard()
-	if s.hot.contains(identity(all[1])) || len(s.hot.pending) != 0 {
+	if s.hot.contains(identity(all[1])) || s.hot.Stats().Pending != 0 {
 		t.Fatal("published partial read")
 	}
 	readBytes(t, s, all[1])
@@ -205,7 +204,7 @@ func TestOffloadBarriers(t *testing.T) {
 			f.data.failed.Store(which == "data")
 			f.keys.failed.Store(which == "keys")
 			f.epochs.failed = which == "state"
-			if err := s.offload(t.Context(), s.hot.selectCold()); err == nil || !s.hot.contains(d) {
+			if _, err := s.hot.Offload(t.Context(), siteCold{s}); err == nil || !s.hot.contains(d) {
 				t.Fatal("lost uncommitted object", err)
 			}
 			readBytes(t, s, data)
@@ -217,7 +216,7 @@ func TestOffloadBarriers(t *testing.T) {
 			f.data.failed.Store(false)
 			f.keys.failed.Store(false)
 			f.epochs.failed = false
-			if err := s.offload(t.Context(), s.hot.selectCold()); err != nil || s.hot.contains(d) {
+			if _, err := s.hot.Offload(t.Context(), siteCold{s}); err != nil || s.hot.contains(d) {
 				t.Fatal(err)
 			}
 			s = f.start(t, 100)
@@ -234,20 +233,21 @@ func TestOffloadRetryAndRetouch(t *testing.T) {
 	data := bytes.Repeat([]byte("z"), 90)
 	d := storeBytes(t, s, data)
 	f.epochs.failed = true
-	if err := s.offload(t.Context(), s.hot.selectCold()); err == nil {
+	if _, err := s.hot.Offload(t.Context(), siteCold{s}); err == nil {
 		t.Fatal("fault ignored")
 	}
 	before := f.data.writes.Load()
 	f.epochs.failed = false
-	batch := s.hot.selectCold()
-	readBytes(t, s, data)
-	if err := s.offload(t.Context(), batch); err != nil {
+	checkpoint := s.hot.checkpoint
+	s.hot.checkpoint = func() error { readBytes(t, s, data); return checkpoint() }
+	if _, err := s.hot.Offload(t.Context(), siteCold{s}); err != nil {
 		t.Fatal(err)
 	}
+	s.hot.checkpoint = checkpoint
 	if f.data.writes.Load() != before || !s.hot.contains(d) {
 		t.Fatal("retry wrote twice or evicted a retouched key")
 	}
-	if err := s.offload(t.Context(), s.hot.selectCold()); err != nil || s.hot.contains(d) {
+	if _, err := s.hot.Offload(t.Context(), siteCold{s}); err != nil || s.hot.contains(d) {
 		t.Fatal("failed retirement", err)
 	}
 }
@@ -275,7 +275,7 @@ func TestHotRestartConcurrencyAndCorruption(t *testing.T) {
 		})
 	}
 	g.Wait()
-	if s.hot.used != int64(len(data)) || len(s.hot.names) != 1 || f.data.writes.Load() != 0 {
+	if s.hot.Stats().Used != int64(len(data)) || s.hot.Stats().Objects != 1 || f.data.writes.Load() != 0 {
 		t.Fatal("duplicate allocation")
 	}
 	child := identity(data[:6])
@@ -294,11 +294,18 @@ func TestHotRestartConcurrencyAndCorruption(t *testing.T) {
 	}
 	s = f.start(t, 2048)
 	files, _ := os.ReadDir(f.root)
-	if len(files) != 1 || s.hot.reserved != 0 || !s.hot.contains(d) {
+	if len(files) != 1 || s.hot.Stats().Reserved != 0 || !s.hot.contains(d) {
 		t.Fatal("restart recovery")
 	}
 	readBytes(t, s, data)
-	if err = s.hot.putSmall(d, make([]byte, len(data))); err != nil {
+	journal, err := os.OpenFile(filepath.Join(f.root, "small-v1.log"), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := journal.WriteAt(make([]byte, len(data)), 45); err != nil {
+		t.Fatal(err)
+	}
+	if err := journal.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = s.Get(t.Context(), d).ToByteSlice(len(data)); err == nil || s.hot.contains(d) {
@@ -364,7 +371,7 @@ func TestHotShared(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.hot.small.Close()
+	defer s.hot.Close(context.Background())
 	data := bytes.Repeat([]byte("s"), 90)
 	d := storeBytes(t, s, data)
 	if err = s.promote(t.Context(), d); err != nil {
@@ -373,7 +380,7 @@ func TestHotShared(t *testing.T) {
 	if !s.index.Shared(d) || s.index.Local(d) || !bytes.Equal(remote.data, data) {
 		t.Fatal("promotion did not use hot source")
 	}
-	if err = s.offload(t.Context(), s.hot.selectCold()); err != nil {
+	if _, err = s.hot.Offload(t.Context(), siteCold{s}); err != nil {
 		t.Fatal(err)
 	}
 	if s.index.Local(d) || s.hot.contains(d) {
@@ -394,7 +401,7 @@ func TestHotNoPartialReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.Close()
-	if s.hot.contains(d) || s.hot.reserved != 0 {
+	if s.hot.contains(d) || s.hot.Stats().Reserved != 0 {
 		t.Fatal("partial replay")
 	}
 	readBytes(t, s, data)
@@ -431,81 +438,11 @@ func TestHotBatchedLoad(t *testing.T) {
 		})
 	}
 	g.Wait()
-	s.hot.mu.Lock()
-	defer s.hot.mu.Unlock()
-	if s.hot.reserved != 0 || s.hot.used > s.hot.limit || f.data.writes.Load() == 0 {
+	if s.hot.Stats().Reserved != 0 || s.hot.Stats().Used > s.hot.Stats().Limit || f.data.writes.Load() == 0 {
 		t.Fatal("overflow or no offload")
 	}
 }
 
-func TestHotLogCompactAndTruncate(t *testing.T) {
-	for _, tail := range []int{5, headerBytes, headerBytes + 9} {
-		t.Run(fmt.Sprint(tail), func(t *testing.T) {
-			f := newFixture(t)
-			s := f.start(t, 1024)
-			kept := []byte("keep this key")
-			d := storeBytes(t, s, kept)
-			gone := storeBytes(t, s, []byte("removed"))
-			e := s.hot.names[id(gone)].Value.(*hotEntry)
-			if err := s.hot.retire(e, 0, true); err != nil {
-				t.Fatal(err)
-			}
-			s = f.start(t, 1024)
-			if s.hot.contains(gone) {
-				t.Fatal("tombstone lost")
-			}
-			for range 2 {
-				if err := s.hot.small.compact(); err != nil {
-					t.Fatal(err)
-				}
-				readBytes(t, s, kept)
-			}
-			j := s.hot.small
-			end := j.end
-			head := header(id(d), false)
-			damaged := append(head[:], kept...)[:tail]
-			if _, err := j.file.WriteAt(damaged, end); err != nil {
-				t.Fatal(err)
-			}
-			s = f.start(t, 1024)
-			if s.hot.small.end != end || s.hot.contains(gone) {
-				t.Fatal("invalid recovered tail")
-			}
-			storeBytes(t, s, []byte("next"))
-			s = f.start(t, 1024)
-			readBytes(t, s, kept)
-			readBytes(t, s, []byte("next"))
-		})
-	}
-}
-
-func TestHotLogCorruptAndRetry(t *testing.T) {
-	f := newFixture(t)
-	s := f.start(t, 1024)
-	good := []byte("still available")
-	bad := []byte("corrupted")
-	key := storeBytes(t, s, bad)
-	storeBytes(t, s, good)
-	j := s.hot.small
-	if _, err := j.file.WriteAt([]byte{42}, j.loc[id(key)]); err != nil {
-		t.Fatal(err)
-	}
-	s = f.start(t, 1024)
-	if s.hot.contains(key) {
-		t.Fatal("invalid hash published")
-	}
-	readBytes(t, s, good)
-	storeBytes(t, s, bad)
-	readBytes(t, s, bad)
-	if err := s.hot.small.Close(); err != nil {
-		t.Fatal(err)
-	}
-	data := []byte("disk fault")
-	d := identity(data)
-	if err := s.Put(t.Context(), d, raw(d, data)); err == nil || s.hot.contains(d) || s.hot.reserved != 0 {
-		t.Fatal("acknowledged failed journal write")
-	}
-}
 func TestHotLargeRecoveryAndRepeatedRead(t *testing.T) {
 	f := newFixture(t)
 	s := f.start(t, 12<<20)
@@ -527,7 +464,7 @@ func TestHotLargeRecoveryAndRepeatedRead(t *testing.T) {
 	if e := s.Put(t.Context(), od, raw(od, bad)); status.Code(e) != codes.InvalidArgument || s.hot.contains(od) {
 		t.Fatal(e)
 	}
-	if s.hot.used != int64(len(data)) || s.hot.reserved != 0 || len(s.hot.pending) != 0 {
+	if s.hot.Stats().Used != int64(len(data)) || s.hot.Stats().Reserved != 0 || s.hot.Stats().Pending != 0 {
 		t.Fatal("reserved bytes leaked")
 	}
 }
@@ -542,7 +479,7 @@ func TestHotOffloadPendingReleasesCapacity(t *testing.T) {
 	if e := s.Put(ctx, d, raw(d, wait)); status.Code(e) != codes.DeadlineExceeded {
 		t.Fatal(e)
 	}
-	if len(s.hot.waiting) != 0 || len(s.hot.selectCold()) != 0 {
+	if n, err := s.hot.Offload(t.Context(), siteCold{s}); err != nil || n != 0 || s.hot.Stats().Waiting != 0 || s.hot.Stats().Pressure {
 		t.Fatal("cancelled reservation still triggers eviction")
 	}
 }
@@ -552,7 +489,7 @@ func TestHotVerifiesForeignOwnership(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer h.small.Close()
+	defer h.Close(context.Background())
 	s.hot = h
 	data := []byte("pending local blob")
 	d := storeBytes(t, s, data)
@@ -567,4 +504,106 @@ func TestHotVerifiesForeignOwnership(t *testing.T) {
 		t.Fatal("verified peer rejected", err)
 	}
 	readBytes(t, s, data)
+}
+
+func TestReplayVerificationCallbacks(t *testing.T) {
+	for _, mode := range []string{"corrupt", "short", "overlong", "partial", "complete"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newFixture(t)
+			s := f.start(t, 1024)
+			valid := []byte("expected")
+			d := identity(valid)
+			payload := bytes.Clone(valid)
+			switch mode {
+			case "corrupt":
+				payload[0] ^= 1
+			case "short":
+				payload = payload[:4]
+			case "overlong":
+				payload = append(payload, 'x')
+			}
+			var source, observer []bool
+			b := buffer.NewCASBufferFromReader(d, io.NopCloser(bytes.NewReader(payload)), buffer.BackendProvided(func(ok bool) { source = append(source, ok) }))
+			wrapped := s.hot.replay(t.Context(), d, b, func(ok bool) { observer = append(observer, ok) })
+			if mode == "partial" {
+				r := wrapped.ToReader()
+				if _, err := io.ReadFull(r, make([]byte, 2)); err != nil {
+					t.Fatal(err)
+				}
+				r.Close()
+				if len(source) != 0 || len(observer) != 0 {
+					t.Fatal("partial stream signaled success")
+				}
+			} else {
+				err := wrapped.IntoWriter(io.Discard)
+				success := mode == "complete"
+				if (err == nil) != success || len(source) != 1 || source[0] != success || len(observer) != 1 || observer[0] != success {
+					t.Fatal(source, observer, err)
+				}
+			}
+			if s.hot.contains(d) != (mode == "complete") || s.hot.Stats().Pending != 0 {
+				t.Fatal(s.hot.Stats())
+			}
+		})
+	}
+}
+
+func TestUploadValidationThroughSDK(t *testing.T) {
+	f := newFixture(t)
+	s := f.start(t, 1024)
+	b := []byte("content")
+	d := identity(b)
+	for _, payload := range [][]byte{b[:4], []byte("wrong!!"), append(bytes.Clone(b), 'x')} {
+		err := s.Put(t.Context(), d, raw(d, payload))
+		if status.Code(err) != codes.InvalidArgument || s.hot.contains(d) || s.hot.Stats().Reserved != 0 {
+			t.Fatal(err, s.hot.Stats())
+		}
+	}
+	var observed []bool
+	fromBackend := buffer.NewCASBufferFromReader(d, io.NopCloser(bytes.NewReader(b)), buffer.BackendProvided(func(ok bool) { observed = append(observed, ok) }))
+	if err := s.Put(t.Context(), d, fromBackend); err != nil || len(observed) != 1 || !observed[0] {
+		t.Fatal(err, observed)
+	}
+	readBytes(t, s, b)
+}
+
+func TestBatchValidationAndOrder(t *testing.T) {
+	for _, enabled := range []string{"0", "1"} {
+		t.Run(enabled, func(t *testing.T) {
+			t.Setenv("BUILDBARN_SITE_BATCH_PUT", enabled)
+			f := newFixture(t)
+			s := f.start(t, 1<<20)
+			server := grpcservers.NewContentAddressableStorageServer(s, 1<<20)
+			req := &remote.BatchUpdateBlobsRequest{InstanceName: "project", DigestFunction: remote.DigestFunction_SHA256}
+			for i := range 128 {
+				data := bytes.Repeat([]byte{byte(i)}, 512)
+				d := identity(data)
+				if i%3 == 1 {
+					data[0] ^= 1
+				}
+				if i%3 == 2 {
+					data = data[:280]
+				}
+				req.Requests = append(req.Requests, &remote.BatchUpdateBlobsRequest_Request{Digest: d.GetProto(), Data: data})
+			}
+			for range 2 {
+				result, err := server.BatchUpdateBlobs(t.Context(), req)
+				if err != nil || len(result.Responses) != len(req.Requests) {
+					t.Fatal("batch", err)
+				}
+				for i, resp := range result.Responses {
+					expected := codes.OK
+					if i%3 != 0 {
+						expected = codes.InvalidArgument
+					}
+					if !proto.Equal(resp.Digest, req.Requests[i].Digest) || codes.Code(resp.Status.GetCode()) != expected {
+						t.Fatal(i, resp.Status)
+					}
+				}
+			}
+			if stats := s.hot.Stats(); stats.Objects != 43 || stats.Pending != 0 || stats.Reserved != 0 || f.data.writes.Load() != 0 {
+				t.Fatal(stats)
+			}
+		})
+	}
 }

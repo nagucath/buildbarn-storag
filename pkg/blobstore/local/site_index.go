@@ -5,6 +5,8 @@ import (
 	"github.com/buildbarn/bb-storage/pkg/blobstore"
 	"github.com/buildbarn/bb-storage/pkg/blobstore/buffer"
 	"github.com/buildbarn/bb-storage/pkg/digest"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // SiteIndex shares the original CAS lock. Only this storage process may
@@ -44,6 +46,22 @@ func (s *SiteIndex) Local(d digest.Digest) bool {
 	_, err := s.table.Get(key)
 	s.store.lock.RUnlock()
 	return err == nil
+}
+
+// OffloadPresent observes the two index states under one lock. A device
+// failure must abort the batch even if the current key appears absent.
+func (s *SiteIndex) OffloadPresent(d digest.Digest) (bool, error) {
+	key := s.store.getKey(d)
+	s.store.lock.RLock()
+	defer s.store.lock.RUnlock()
+	if _, ok := s.table.retired[key]; ok {
+		return true, nil
+	}
+	_, err := s.table.Get(key)
+	if status.Code(err) == codes.NotFound {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // SetShared is called after committing ownership to durable storage.

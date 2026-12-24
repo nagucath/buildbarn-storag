@@ -1,7 +1,9 @@
 package grpcservers
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"os"
 	"sync"
 
@@ -128,11 +130,20 @@ func (s *contentAddressableStorageServer) BatchUpdateBlobs(ctx context.Context, 
 	response := &remoteexecution.BatchUpdateBlobsResponse{
 		Responses: make([]*remoteexecution.BatchUpdateBlobsResponse_Response, len(in.Requests)),
 	}
+	siteBatch := os.Getenv("BUILDBARN_SITE_BATCH_PUT") == "1"
 	put := func(i int) {
 		request := in.Requests[i]
 		d, err := digestFunction.NewDigestFromProto(request.Digest)
 		if err == nil {
-			err = s.contentAddressableStorage.Put(ctx, d, buffer.NewCASBufferFromByteSlice(d, request.Data, buffer.UserProvided))
+			var b buffer.Buffer
+			if siteBatch {
+				// Defer verification to the receiving pool. This also validates
+				// duplicate uploads without hashing admitted objects twice.
+				b = buffer.NewCASBufferFromReader(d, io.NopCloser(bytes.NewReader(request.Data)), buffer.UserProvided)
+			} else {
+				b = buffer.NewCASBufferFromByteSlice(d, request.Data, buffer.UserProvided)
+			}
+			err = s.contentAddressableStorage.Put(ctx, d, b)
 		}
 		response.Responses[i] = &remoteexecution.BatchUpdateBlobsResponse_Response{
 			Digest: request.Digest,
@@ -141,7 +152,7 @@ func (s *contentAddressableStorageServer) BatchUpdateBlobs(ctx context.Context, 
 	}
 	// Coalesce independent small writes into the site's durable group
 	// commit. The original order and per-object gRPC errors are retained.
-	if len(in.Requests) > 1 && os.Getenv("BUILDBARN_SITE_BATCH_PUT") == "1" {
+	if len(in.Requests) > 1 && siteBatch {
 		var wg sync.WaitGroup
 		n := min(32, len(in.Requests))
 		for worker := range n {

@@ -4,11 +4,22 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$root/../.." && pwd)
 output=$(realpath -m "${1:?expected a destination binary}")
+infra=$(realpath "${2:?expected the Infra checkout}")
 workdir=$(mktemp -d)
 trap 'rm -r -- "$workdir"' EXIT
 export GOWORK=off GOTOOLCHAIN=local GOFLAGS=-mod=readonly
 cp -R "$repo"/{cmd,internal,pkg,go.mod,go.sum} "$workdir/"
 cd "$workdir"
+# Only import the checked Linux Go source closure. Keep the worker's
+# dependency graph and the SDK's public import paths unchanged.
+sdk=third_party/infra/go
+mkdir -p "$sdk"
+cp "$root/infra.go.mod" "$sdk/go.mod"
+while read -r hash path; do
+    [[ $hash =~ ^[a-f0-9]{64}$ && $path =~ ^(fs|storage)/[A-Za-z0-9_/]+\.(go|mod)$ ]] || exit 1
+    install -D -m 0644 "$infra/go/$path" "$sdk/$path"
+done < "$root/infra.sha256"
+(cd "$sdk" && sha256sum --strict --quiet --check "$root/infra.sha256")
 go test -race ./pkg/blobstore/site
 # Upstream's Bazel test mocks do not exist in the Git archive. Check all
 # production files in the modified packages, including build constraints.
