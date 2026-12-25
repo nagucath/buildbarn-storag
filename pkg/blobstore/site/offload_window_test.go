@@ -56,15 +56,17 @@ func TestColdLookupWindow(t *testing.T) {
 type recordingCold struct {
 	siteCold
 	windows []int
+	before  func(int)
 }
 
 func (c *recordingCold) ContainsMany(ctx context.Context, keys []offload.Key) ([]bool, error) {
 	c.windows = append(c.windows, len(keys))
+	c.before(len(c.windows))
 	return c.siteCold.ContainsMany(ctx, keys)
 }
 
 func TestOffloadConfirmWindows(t *testing.T) {
-	for _, fail := range []bool{false, true} {
+	for _, failAt := range []int{0, 3, 4} {
 		f := newFixture(t)
 		s := f.start(t, 860)
 		c := &recordingCold{siteCold: siteCold{s}}
@@ -74,22 +76,21 @@ func TestOffloadConfirmWindows(t *testing.T) {
 		}
 		storeBytes(t, s, bytes.Repeat([]byte{2}, 602))
 		wantBytes := int64(602)
-		if fail {
+		wantWindows := []int{128, 1, 128, 1}
+		if failAt != 0 {
+			// Stop probing at the first failure. Even a failure in the
+			// last window must retain the first 128 confirmed objects.
 			wantBytes = 860
-			checkpoint := s.hot.checkpoint
-			s.hot.checkpoint = func() error {
-				err := checkpoint()
-				f.keys.readFail.Store(true)
-				return err
-			}
+			wantWindows = wantWindows[:failAt]
 		}
+		c.before = func(window int) { f.keys.readFail.Store(window == failAt) }
 		n, err := s.hot.Offload(t.Context(), c)
-		if n != 129 || !slices.Equal(c.windows, []int{128, 1, 128, 1}) {
+		if n != 129 || !slices.Equal(c.windows, wantWindows) {
 			t.Fatal("missing pre-transfer or confirmation window", n, c.windows, err)
 		}
-		if (err != nil) != fail || s.hot.Stats().Used != wantBytes {
-			t.Fatal("incorrect retirement", fail, s.hot.Stats(), err)
+		if (err != nil) != (failAt != 0) || s.hot.Stats().Used != wantBytes {
+			t.Fatal("incorrect retirement", failAt, s.hot.Stats(), err)
 		}
-		t.Logf("selected=%d fail-after-checkpoint=%v index windows=%v retained bytes=%d", n, fail, c.windows, s.hot.Stats().Used)
+		t.Logf("selected=%d fail-at-window=%d index windows=%v retained bytes=%d", n, failAt, c.windows, s.hot.Stats().Used)
 	}
 }
