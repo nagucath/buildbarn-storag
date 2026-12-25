@@ -15,6 +15,11 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+var coldWindows = prometheus.NewHistogram(prometheus.HistogramOpts{
+	Name: "buildbarn_site_cold_lookup_keys", Help: "Keys per offload index read lock before transfer and after checkpoint.",
+	Buckets: prometheus.ExponentialBuckets(1, 2, 8),
+})
+
 var hotTraffic = prometheus.NewCounterVec(prometheus.CounterOpts{Name: "buildbarn_site_hot_transfer_bytes_total", Help: "Validated local hot tier transfers."}, []string{"operation"})
 
 type hotPool struct {
@@ -51,6 +56,7 @@ func registerHot(h *hotPool) {
 	if h == nil {
 		return
 	}
+	prometheus.MustRegister(coldWindows)
 	prometheus.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 		Name: "buildbarn_site_hot_object_limit", Help: "Maximum number of resident and reserved hot objects.",
 	}, func() float64 { return float64(h.maxObjects) }))
@@ -121,6 +127,7 @@ func (h *hotPool) put(ctx context.Context, d digest.Digest, b buffer.Buffer) err
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return status.FromContextError(err).Err()
 	case errors.Is(err, offload.ErrBusy):
+		events.WithLabelValues("hot_busy").Inc()
 		return status.Error(codes.ResourceExhausted, "NVMe hot tier busy")
 	case errors.Is(err, offload.ErrClosed):
 		return status.Error(codes.Unavailable, "NVMe hot tier closed")
@@ -152,6 +159,28 @@ func (c siteCold) Contains(ctx context.Context, k offload.Key) (bool, error) {
 	}
 	return c.s.index.OffloadPresent(d)
 }
+
+var _ offload.BatchLookup = siteCold{}
+
+func (c siteCold) ContainsMany(ctx context.Context, keys []offload.Key) ([]bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var ds [offload.MaxBatchKeys]digest.Digest
+	if len(keys) > len(ds) {
+		return nil, offload.ErrInvalid
+	}
+	for i, k := range keys {
+		d, err := item(k).digest()
+		if err != nil {
+			return nil, err
+		}
+		ds[i] = d
+	}
+	coldWindows.Observe(float64(len(keys)))
+	return c.s.index.OffloadPresentMany(ctx, ds[:len(keys)])
+}
+
 func (c siteCold) PutPack(ctx context.Context, keys []offload.Key, data []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -189,8 +218,8 @@ func (s *store) offloadLoop(ctx context.Context) {
 // bounded windows. Presence checks never count as S3 popularity samples.
 func (s *store) findInTiers(ctx context.Context, ds digest.Set) (digest.Set, error) {
 	missing, urgent := digest.NewSetBuilder(), digest.NewSetBuilder()
-	var keys [128]offload.Key
-	var hits [128]bool
+	var keys [offload.MaxBatchKeys]offload.Key
+	var hits [offload.MaxBatchKeys]bool
 	var hotHits int
 	for rest := ds.Items(); len(rest) > 0; {
 		if err := ctx.Err(); err != nil {

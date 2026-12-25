@@ -28,12 +28,14 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: wignerStan/infra
-          ref: e771893582cdd135bacc3e518b0b29d8534212da
+          ref: 0085d82f0cf768d828a06170def02099f39829d3
           ssh-key: ${{ secrets.INFRA_DEPLOY_KEY }}
           persist-credentials: false
           path: .infra-sdk
           sparse-checkout: |
-            go/fs
+            go/crypto/entropy
+            go/files
+            go/time/timer
             go/storage/capacity
             go/storage/content/verify
             go/storage/offload

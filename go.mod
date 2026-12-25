@@ -130,7 +130,6 @@ require (
 	github.com/prometheus/procfs v0.19.2 // indirect
 	github.com/spiffe/go-spiffe/v2 v2.6.0 // indirect
 	github.com/wignerStan/infra/go v0.0.0
-	github.com/wignerStan/infra/go/fs/filelock v0.1.0
 	github.com/x448/float16 v0.8.4 // indirect
 	go.etcd.io/bbolt v1.5.0
 	go.opentelemetry.io/auto/sdk v1.2.1 // indirect
@@ -163,5 +162,3 @@ require (
 )
 
 replace github.com/wignerStan/infra/go => ./third_party/infra/go
-
-replace github.com/wignerStan/infra/go/fs/filelock => ./third_party/infra/go/fs/filelock

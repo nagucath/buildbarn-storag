@@ -1,6 +1,7 @@
 package local
 
 import (
+	"context"
 	"errors"
 
 	"github.com/buildbarn/bb-storage/pkg/blobstore"
@@ -56,6 +57,40 @@ func (s *SiteIndex) OffloadPresent(d digest.Digest) (bool, error) {
 	key := s.store.getKey(d)
 	s.store.lock.RLock()
 	defer s.store.lock.RUnlock()
+	return s.offloadPresentLocked(key, d.GetSizeBytes())
+}
+
+// OffloadPresentMany holds a single read lock for a bounded window of index
+// lookups. Compute keys before locking. Never return a partial confirmation
+// if the device fails or the offload is canceled.
+func (s *SiteIndex) OffloadPresentMany(ctx context.Context, ds []digest.Digest) ([]bool, error) {
+	var keys [128]Key
+	if len(ds) > len(keys) {
+		return nil, errors.New("invalid offload window")
+	}
+	for i, d := range ds {
+		keys[i] = s.store.getKey(d)
+	}
+	hits := make([]bool, len(ds))
+	s.store.lock.RLock()
+	defer s.store.lock.RUnlock()
+	for i, d := range ds {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		ok, err := s.offloadPresentLocked(keys[i], d.GetSizeBytes())
+		if err != nil {
+			return nil, err
+		}
+		hits[i] = ok
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return hits, nil
+}
+
+func (s *SiteIndex) offloadPresentLocked(key Key, size int64) (bool, error) {
 	if _, ok := s.table.retired[key]; ok {
 		return true, nil
 	}
@@ -71,7 +106,7 @@ func (s *SiteIndex) OffloadPresent(d digest.Digest) (bool, error) {
 	if status.Code(err) == codes.NotFound {
 		return false, nil
 	}
-	return err == nil, err
+	return err == nil && loc.SizeBytes == size, err
 }
 
 // SetShared is called after committing ownership to durable storage.

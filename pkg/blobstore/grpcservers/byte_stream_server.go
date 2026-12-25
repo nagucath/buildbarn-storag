@@ -27,11 +27,11 @@ type byteStreamServer struct {
 // writing blobs to a BlobAccess. It is used by Bazel to access the
 // Content Addressable Storage (CAS).
 func NewByteStreamServer(blobAccess blobstore.BlobAccess, readChunkSize int, zstdPool bb_zstd.Pool) bytestream.ByteStreamServer {
-	return &byteStreamServer{
+	return limitSiteWrites(&byteStreamServer{
 		blobAccess:    blobAccess,
 		readChunkSize: readChunkSize,
 		zstdPool:      zstdPool,
-	}
+	})
 }
 
 func (s *byteStreamServer) Read(in *bytestream.ReadRequest, out bytestream.ByteStream_ReadServer) error {
